@@ -3,9 +3,9 @@
  *
  * Cria um pedido da loja (store_orders + store_order_items).
  *
- * O banco cuida automaticamente via triggers de:
- *   - validar e decrementar estoque (fn_decrement_stock)
- *   - validar cupom e incrementar uso (fn_validate_coupon_on_order)
+ * O banco cuida via trigger de validar e decrementar estoque (fn_decrement_stock).
+ * O cupom é validado e aplicado AQUI (lib/store/coupon) — total_value já sai
+ * com desconto e é o valor cobrado no Pix.
  *
  * O pedido nasce com status 'pendente'. O pagamento será
  * adicionado em camada posterior (Efí / Mercado Pago).
@@ -13,6 +13,8 @@
 
 import { NextRequest, NextResponse } from "next/server"
 import { createClient } from "@/lib/supabase/server"
+import { createAdminClient } from "@/lib/supabase/admin"
+import { validarCupom, type CupomValido } from "@/lib/store/coupon"
 
 interface ItemInput {
   product_id: string
@@ -86,20 +88,20 @@ export async function POST(req: NextRequest) {
       totalValue += produto.price * item.quantity
     }
 
+    // ── Cupom: valida e aplica o desconto aqui (não há trigger no banco) ──
+    // Desconto sobre os produtos (não sobre o frete), igual ao checkout.
+    let cupom: CupomValido | null = null
+    if (couponCode) {
+      const r = await validarCupom(supabase, couponCode, totalValue, user.id)
+      if (!r.ok) return NextResponse.json({ ok: false, error: r.error }, { status: 400 })
+      cupom = r.coupon
+    }
+    const couponDiscount = cupom ? Math.min(cupom.discount, totalValue) : 0
+    totalValue -= couponDiscount
+
     // Soma o frete ao total (valor do frete validado no cliente via Melhor Envio)
     const shippingCost = shippingOption?.preco ? Number(shippingOption.preco) : 0
     totalValue += shippingCost
-
-    // ── Resolve cupom (se houver) ──
-    let couponId: string | null = null
-    if (couponCode) {
-      const { data: coupon } = await supabase
-        .from("coupons")
-        .select("id")
-        .eq("code", couponCode)
-        .single()
-      couponId = coupon?.id ?? null
-    }
 
     // ── Negativos a incluir no envio ──
     // Se o cliente pediu, busca TODOS os filmes concluídos dele que ainda
@@ -122,7 +124,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // ── Cria o pedido — o trigger valida cupom e ajusta coupon_discount ──
+    // ── Cria o pedido (total_value já com desconto; é o valor cobrado no Pix) ──
     const { data: order, error: orderErr } = await supabase
       .from("store_orders")
       .insert({
@@ -137,7 +139,8 @@ export async function POST(req: NextRequest) {
         me_service_id:     shippingOption?.id ?? null,
         shipping_cep:      cep,
         cpf:               cpf,
-        coupon_id:         couponId,
+        coupon_id:         cupom?.id ?? null,
+        coupon_discount:   couponDiscount,
         film_ids:          filmIds,
       })
       .select("id, total_value, coupon_discount")
@@ -170,6 +173,16 @@ export async function POST(req: NextRequest) {
         { ok: false, error: itemsErr.message ?? "Erro ao adicionar itens." },
         { status: 400 }
       )
+    }
+
+    // ── Conta o uso do cupom (coupons não é gravável pelo cliente → admin) ──
+    // ponytail: read-then-write, dois checkouts simultâneos podem passar do
+    // max_uses por 1; trocar por RPC atômica se cupom de uso único for disputado.
+    if (cupom) {
+      await createAdminClient()
+        .from("coupons")
+        .update({ uses_count: cupom.uses_count + 1 })
+        .eq("id", cupom.id)
     }
 
     // ── Marca os negativos incluídos como "embalado" ──
